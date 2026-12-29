@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Мини Gorilla Tag</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; font-family: sans-serif; }
+  #info {
+    position: fixed; top: 12px; left: 12px; z-index: 10;
+    color: #fff; background: rgba(0,0,0,.6); padding: 10px 14px;
+    border-radius: 8px; max-width: 440px; line-height: 1.45;
+  }
+  #info.hidden { display: none; }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div id="info">
+  <b>Мини Gorilla Tag</b><br>
+  Нажми <b>Enter VR</b> внизу.<br>
+  Двигайся, упираясь руками в пол, стены и платформы (как обезьяна), и отпускай, чтобы лететь по инерции.<br>
+  Красный бот — <b>водящий</b>. Если ты водящий — коснись рукой любого бота, чтобы осалить его.
+  Если водящий бот коснётся тебя — водящим станешь ты.
+</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+// ---------- Настройки ----------
+const GRAVITY = 9.8;
+const MAX_SPEED = 9;
+const HAND_R = 0.12;
+const BODY_R = 0.3;
+const ARENA = 27;
+const TAG_COOLDOWN = 1.5;
+const BOT_COUNT = 5;
+const BOT_COLORS = [0x4a90e2, 0x50c878, 0xffa500, 0xb266ff, 0x40e0d0, 0xff69b4];
+
+function rand(a, b) { return a + Math.random() * (b - a); }
+function clamp(v, a, b) { return Math.min(b, Math.max(a, v)); }
+
+// ---------- Рендерер, сцена, камера ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(window.devicePixelRatio);
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.xr.enabled = true;
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(VRButton.createButton(renderer));
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87ceeb);
+scene.fog = new THREE.Fog(0x87ceeb, 30, 80);
+
+const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.05, 200);
+// rig — «тело» игрока. Двигаем rig, а голова и контроллеры едут вместе с ним.
+const rig = new THREE.Group();
+rig.position.set(0, 0, 10);
+rig.add(camera);
+scene.add(rig);
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x446644, 1.0));
+const sun = new THREE.DirectionalLight(0xffffff, 1.2);
+sun.position.set(10, 20, 5);
+scene.add(sun);
+
+// ---------- Уровень ----------
+const solids = []; // твёрдые коробки {min, max} — по ним считаем касания
+
+// x, z — центр по горизонтали, y — нижняя грань
+function addBox(x, y, z, w, h, d, color) {
+  const mesh = new THREE.Mesh(
+    new THREE.BoxGeometry(w, h, d),
+    new THREE.MeshStandardMaterial({ color })
+  );
+  mesh.position.set(x, y + h / 2, z);
+  scene.add(mesh);
+  solids.push({
+    min: new THREE.Vector3(x - w / 2, y, z - d / 2),
+    max: new THREE.Vector3(x + w / 2, y + h, z + d / 2),
+  });
+  return mesh;
+}
+
+// Пол (верхняя грань на y = 0)
+addBox(0, -0.5, 0, ARENA * 2 + 6, 0.5, ARENA * 2 + 6, 0x5a9e4b);
+
+// Стены по периметру
+addBox(0, 0, -ARENA, ARENA * 2 + 2, 6, 1, 0x8b5a2b);
+addBox(0, 0,  ARENA, ARENA * 2 + 2, 6, 1, 0x8b5a2b);
+addBox(-ARENA, 0, 0, 1, 6, ARENA * 2 + 2, 0x8b5a2b);
+addBox( ARENA, 0, 0, 1, 6, ARENA * 2 + 2, 0x8b5a2b);
+
+// Случайные платформы, на которые можно залезать руками
+const PLAT_COLORS = [0xe07b39, 0x3b82f6, 0xf5d142, 0x9b59b6, 0x2ecc71];
+for (let i = 0; i < 14; i++) {
+  let x, z;
+  do {
+    x = rand(-ARENA + 4, ARENA - 4);
+    z = rand(-ARENA + 4, ARENA - 4);
+  } while (Math.hypot(x, z) < 6);
+  const top = rand(1.2, 4.5);
+  const w = rand(3, 5), d = rand(3, 5);
+  addBox(x, top - 0.6, z, w, 0.6, d, PLAT_COLORS[i % PLAT_COLORS.length]);
+}
+
+// ---------- Руки (контроллеры) ----------
+const handMat = new THREE.MeshStandardMaterial({ color: 0x3b2a1e, roughness: 0.8 });
+const hitMat = new THREE.MeshStandardMaterial({ color: 0xff2222, emissive: 0x770000 });
+
+const hands = [0, 1].map((i) => {
+  const ctrl = renderer.xr.getController(i);
+  rig.add(ctrl);
+  const mesh = new THREE.Mesh(new THREE.SphereGeometry(HAND_R, 16, 12), handMat);
+  ctrl.add(mesh);
+  return {
+    ctrl,
+    mesh,
+    prev: new THREE.Vector3(),   // позиция контроллера в прошлом кадре (в системе rig)
+    delta: new THREE.Vector3(),  // как далеко рука сместилась за кадр
+    touching: false,
+  };
+});
+
+// ---------- Боты (водящий / убегающие) ----------
+const bots = [];
+for (let i = 0; i < BOT_COUNT; i++) {
+  const baseColor = BOT_COLORS[i % BOT_COLORS.length];
+  const mat = new THREE.MeshStandardMaterial({ color: baseColor });
+  const g = new THREE.Group();
+  const body = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.8, 0.5), mat);
+  body.position.y = 0.8;
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.25, 16, 12), mat);
+  head.position.y = 1.55;
+  g.add(body, head);
+
+  let x, z;
+  do {
+    x = rand(-ARENA + 3, ARENA - 3);
+    z = rand(-ARENA + 3, ARENA - 3);
+  } while (Math.hypot(x, z) < 8);
+  g.position.set(x, 0, z);
+  scene.add(g);
+
+  bots.push({
+    g, mat, baseColor,
+    it: false, cd: 0, timer: 0,
+    target: new THREE.Vector3(x, 0, z),
+  });
+}
+
+function setBotIt(b, on) {
+  b.it = on;
+  b.mat.color.setHex(on ? 0xff2222 : b.baseColor);
+}
+
+let playerIt = false;
+let playerCd = 0;
+let tagsMade = 0;
+let timesTagged = 0;
+let elapsed = 0;
+
+function setPlayerIt(on) {
+  playerIt = on;
+  for (const h of hands) h.mesh.material = on ? hitMat : handMat;
+}
+
+setBotIt(bots[0], true); // стартовый водящий
+
+// ---------- HUD (текст перед глазами) ----------
+const hudCanvas = document.createElement('canvas');
+hudCanvas.width = 1024;
+hudCanvas.height = 256;
+const hctx = hudCanvas.getContext('2d');
+const hudTex = new THREE.CanvasTexture(hudCanvas);
+const hud = new THREE.Mesh(
+  new THREE.PlaneGeometry(0.8, 0.2),
+  new THREE.MeshBasicMaterial({ map: hudTex, transparent: true })
+);
+hud.position.set(0, -0.15, -1);
+camera.add(hud);
+
+let hudKey = '';
+function fmtTime(s) {
+  const m = Math.floor(s / 60), sec = Math.floor(s % 60);
+  return `${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
+}
+function updateHud() {
+  const line1 = playerIt ? 'Ты ВОДЯЩИЙ! Коснись бота рукой, чтобы осалить' : 'Беги! Водящий — красный бот';
+  const line2 = `Осалил: ${tagsMade}   Осалили тебя: ${timesTagged}   Время: ${fmtTime(elapsed)}`;
+  const key = line1 + line2;
+  if (key === hudKey) return;
+  hudKey = key;
+  hctx.fillStyle = 'rgba(0,0,0,0.55)';
+  hctx.fillRect(0, 0, hudCanvas.width, hudCanvas.height);
+  hctx.fillStyle = '#ffffff';
+  hctx.font = 'bold 50px sans-serif';
+  hctx.fillText(line1, 30, 90);
+  hctx.font = '40px sans-serif';
+  hctx.fillText(line2, 30, 190);
+  hudTex.needsUpdate = true;
+}
+
+// ---------- Физика ----------
+const vel = new THREE.Vector3();
+const tmpA = new THREE.Vector3();
+const tmpB = new THREE.Vector3();
+const pushSum = new THREE.Vector3();
+
+// Есть ли твёрдое тело в точке p (с радиусом r)
+function insideSolid(p, r) {
+  for (const s of solids) {
+    if (p.x >= s.min.x - r && p.x <= s.max.x + r &&
+        p.y >= s.min.y - r && p.y <= s.max.y + r &&
+        p.z >= s.min.z - r && p.z <= s.max.z + r) return true;
+  }
+  return false;
+}
+
+// Высота поверхности под игроком (самая высокая грань ниже/около ног)
+function groundAt(x, z, y) {
+  let best = -Infinity;
+  for (const s of solids) {
+    if (x < s.min.x - BODY_R || x > s.max.x + BODY_R ||
+        z < s.min.z - BODY_R || z > s.max.z + BODY_R) continue;
+    if (s.max.y <= y + 0.3 && s.max.y > best) best = s.max.y;
+  }
+  return best;
+}
+
+// ---------- Логика ботов ----------
+function updateBot(b, dt) {
+  const p = b.g.position;
+  const dxp = p.x - rig.position.x;
+  const dzp = p.z - rig.position.z;
+  const distP = Math.hypot(dxp, dzp);
+  let tx, tz, speed;
+
+  if (b.it) {
+    // водящий бот гонится за игроком
+    tx = rig.position.x; tz = rig.position.z; speed = 3.0;
+  } else if (playerIt && distP < 12) {
+    // игрок водящий — бот убегает
+    tx = p.x + dxp * 2; tz = p.z + dzp * 2; speed = 3.4;
+  } else {
+    // просто бегает по арене
+    b.timer -= dt;
+    if (b.timer <= 0) {
+      b.target.set(rand(-ARENA + 3, ARENA - 3), 0, rand(-ARENA + 3, ARENA - 3));
+      b.timer = rand(2, 5);
+    }
+    tx = b.target.x; tz = b.target.z; speed = 2;
+  }
+
+  const dx = tx - p.x, dz = tz - p.z, d = Math.hypot(dx, dz);
+  if (d > 0.05) {
+    const s = Math.min(speed * dt, d);
+    p.x += (dx / d) * s;
+    p.z += (dz / d) * s;
+    b.g.rotation.y = Math.atan2(dx, dz);
+  }
+  p.x = clamp(p.x, -ARENA + 2, ARENA - 2);
+  p.z = clamp(p.z, -ARENA + 2, ARENA - 2);
+}
+
+// ---------- Главный цикл ----------
+const clock = new THREE.Clock();
+
+function update() {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  elapsed += dt;
+  playerCd = Math.max(0, playerCd - dt);
+  for (const b of bots) b.cd = Math.max(0, b.cd - dt);
+
+  // 1. Руки: если рука касается поверхности и двигается — тело уезжает в обратную сторону.
+  //    Так рука остаётся «прибитой» к поверхности — это и есть лазание/толчок как в Gorilla Tag.
+  pushSum.set(0, 0, 0);
+  let pushing = false;
+  for (const h of hands) {
+    h.delta.subVectors(h.ctrl.position, h.prev);
+    h.prev.copy(h.ctrl.position);
+    if (h.delta.length() > 0.25) h.delta.set(0, 0, 0); // защита от скачков трекинга
+
+    tmpA.copy(rig.position).add(h.ctrl.position); // мировая позиция руки
+    h.touching = insideSolid(tmpA, HAND_R + 0.03);
+    if (h.touching && h.delta.lengthSq() > 1e-6) {
+      pushSum.sub(h.delta);
+      pushing = true;
+    }
+  }
+
+  if (pushing) {
+    rig.position.add(pushSum);
+    vel.copy(pushSum).divideScalar(dt); // запоминаем импульс — при отпускании тело полетит дальше
+    if (vel.length() > MAX_SPEED) vel.setLength(MAX_SPEED);
+  } else {
+    vel.y -= GRAVITY * dt;
+    rig.position.addScaledVector(vel, dt);
+  }
+
+  // Границы арены и падение за карту
+  rig.position.x = clamp(rig.position.x, -ARENA + 1.5, ARENA - 1.5);
+  rig.position.z = clamp(rig.position.z, -ARENA + 1.5, ARENA - 1.5);
+  if (rig.position.y < -20) {
+    rig.position.set(0, 0, 10);
+    vel.set(0, 0, 0);
+  }
+
+  // Опора: стоим на полу или на платформе
+  const gh = groundAt(rig.position.x, rig.position.z, rig.position.y);
+  let grounded = false;
+  if (rig.position.y <= gh + 0.001) {
+    rig.position.y = gh;
+    if (vel.y < 0) vel.y = 0;
+    grounded = true;
+  }
+  // Трение: на земле сильнее, в воздухе инерция сохраняется
+  const k = grounded ? Math.exp(-6 * dt) : Math.exp(-0.5 * dt);
+  vel.x *= k;
+  vel.z *= k;
+
+  // 2. Осалки
+  const bodyC = tmpA.set(rig.position.x, rig.position.y + 0.9, rig.position.z);
+  for (const b of bots) {
+    tmpB.set(b.g.position.x, 0.9, b.g.position.z);
+    // бот-водящий коснулся игрока телом
+    if (b.it && !playerIt && playerCd <= 0 && bodyC.distanceTo(tmpB) < 0.85) {
+      setBotIt(b, false);
+      setPlayerIt(true);
+      timesTagged++;
+      playerCd = TAG_COOLDOWN;
+      b.cd = TAG_COOLDOWN;
+      break;
+    }
+  }
+  // игрок-водящий осаливает бота рукой
+  if (playerIt && playerCd <= 0) {
+    outer:
+    for (const b of bots) {
+      if (b.it || b.cd > 0) continue;
+      tmpB.set(b.g.position.x, 0.9, b.g.position.z);
+      for (const h of hands) {
+        tmpA.copy(rig.position).add(h.ctrl.position);
+        if (tmpA.distanceTo(tmpB) < 0.6 + HAND_R) {
+          setBotIt(b, true);
+          setPlayerIt(false);
+          tagsMade++;
+          playerCd = TAG_COOLDOWN;
+          b.cd = TAG_COOLDOWN;
+          break outer;
+        }
+      }
+    }
+  }
+
+  // 3. Боты
+  for (const b of bots) updateBot(b, dt);
+
+  updateHud();
+  renderer.render(scene, camera);
+}
+
+renderer.xr.addEventListener('sessionstart', () => {
+  document.getElementById('info').classList.add('hidden');
+});
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+renderer.setAnimationLoop(update);
+</script>
+</body>
+</html>
